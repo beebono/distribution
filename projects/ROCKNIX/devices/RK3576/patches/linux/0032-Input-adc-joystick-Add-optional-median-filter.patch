@@ -1,0 +1,72 @@
+Subject: [PATCH] Input: adc-joystick: Add optional median filter
+
+--- a/drivers/input/joystick/adc-joystick.c
++++ b/drivers/input/joystick/adc-joystick.c
+@@ -10,12 +10,16 @@
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
++#include <linux/sort.h>
+ 
+ #include <linux/unaligned.h>
+ 
++#define ADC_JOYSTICK_MEDIAN_SAMPLES 5
++
+ struct adc_joystick_axis {
+ 	u32 code;
+ 	bool inverted;
++	bool median;
+ };
+ 
+ struct adc_joystick {
+@@ -35,13 +39,39 @@ static int adc_joystick_invert(struct in
+ 	return (max + min) - val;
+ }
+ 
++static int adc_joystick_cmp(const void *a, const void *b)
++{
++	return *(const int *)a - *(const int *)b;
++}
++
++static int adc_joystick_read(struct adc_joystick *joy, int axis, int *val)
++{
++	int samples[ADC_JOYSTICK_MEDIAN_SAMPLES];
++	int i, ret;
++
++	if (!joy->axes[axis].median)
++		return iio_read_channel_raw(&joy->chans[axis], val);
++
++	for (i = 0; i < ARRAY_SIZE(samples); i++) {
++		ret = iio_read_channel_raw(&joy->chans[axis], &samples[i]);
++		if (ret < 0)
++			return ret;
++	}
++
++	sort(samples, ARRAY_SIZE(samples), sizeof(samples[0]),
++	     adc_joystick_cmp, NULL);
++	*val = samples[ARRAY_SIZE(samples) / 2];
++
++	return 0;
++}
++
+ static void adc_joystick_poll(struct input_dev *input)
+ {
+ 	struct adc_joystick *joy = input_get_drvdata(input);
+ 	int i, val, ret;
+ 
+ 	for (i = 0; i < joy->num_chans; i++) {
+-		ret = iio_read_channel_raw(&joy->chans[i], &val);
++		ret = adc_joystick_read(joy, i, &val);
+ 		if (ret < 0)
+ 			return;
+ 		if (joy->axes[i].inverted)
+@@ -186,6 +216,9 @@ static int adc_joystick_set_axes(struct
+ 		if (fwnode_property_read_u32(child, "abs-flat", &flat))
+ 			flat = 0;
+ 
++		axes[i].median = fwnode_property_read_bool(child,
++							   "rocknix,median-filter");
++
+ 		input_set_abs_params(joy->input, axes[i].code,
+ 				     range[0], range[1], fuzz, flat);
+ 	}
