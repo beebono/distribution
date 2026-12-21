@@ -101,6 +101,7 @@
     </RK3576>
     <RK3562 mkimage_options="dtb,extlinux,uboot" fdt="device_trees/rk3562-aislpc-pocket-ais.dtb" fdt_type="fdt">
       <file>rk3562-aislpc-pocket-ais</file>
+      <file>rk3562-aislpc-rg43h-pro</file>
     </RK3562>
   </RK3576>
   <RK3588 mkimage_options="dtb,extlinux,uboot" fdt="device_trees/rk3588s-gameforce-ace.dtb" fdt_type="fdt" dtb_prefix="rockchip">

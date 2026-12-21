@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ROCKNIX (https://rocknix.org)
+
+LOADER="/usr/share/bootloader/RK3562_uboot.bin"
+BACKUP="/storage/backup/emmc-idbloader.img"
+SECTORS=8160
+
+die() { echo "$*" >&2; exit 1; }
+
+is_idbloader() {
+  [ "$(dd if="$1" bs=512 skip="$2" count=1 2>/dev/null | head -c 4)" = "RKNS" ]
+}
+
+write_loader() {
+  dd if="$1" of="${EMMC}" bs=512 seek=64 count=${SECTORS} conv=fsync,notrunc 2>/dev/null || die "Write to ${EMMC} failed."
+  OLD=$(dd if="$1" bs=512 count=${SECTORS} 2>/dev/null | md5sum)
+  NEW=$(dd if="${EMMC}" bs=512 skip=64 count=${SECTORS} 2>/dev/null | md5sum)
+  [ "${OLD}" = "${NEW}" ] || die "Verify failed, restore with: $0 restore"
+  echo "Done, reboot to apply."
+}
+
+grep -q "rockchip,rk3562" /proc/device-tree/compatible || die "Not an RK3562 device."
+
+for DEV in /sys/block/mmcblk[0-9]; do
+  [ "$(cat ${DEV}/device/type 2>/dev/null)" = "MMC" ] && EMMC="/dev/${DEV##*/}"
+done
+[ -n "${EMMC}" ] || die "No eMMC found."
+
+BOOT_DISK=$(df /flash | awk 'END {print $1}' | sed -e "s,p[0-9]*$,,")
+[ "${EMMC}" = "${BOOT_DISK}" ] && die "Booted from eMMC, nothing to do."
+
+case "$1" in
+  install)
+    is_idbloader "${LOADER}" 0 || die "No valid loader in ${LOADER}."
+    is_idbloader "${EMMC}" 64 || die "No loader on ${EMMC}, nothing to replace."
+    if [ ! -f "${BACKUP}" ]; then
+      mkdir -p "${BACKUP%/*}"
+      dd if="${EMMC}" of="${BACKUP}" bs=512 skip=64 count=${SECTORS} 2>/dev/null || die "Backup failed."
+      echo "Saved the current eMMC loader to ${BACKUP}"
+    fi
+    write_loader "${LOADER}"
+    ;;
+  restore)
+    [ -f "${BACKUP}" ] || die "No backup at ${BACKUP}."
+    write_loader "${BACKUP}"
+    ;;
+  *)
+    echo "Usage: $0 install|restore"
+    echo "Replaces the DDR init and SPL on the eMMC with the ones from this SD card."
+    echo "The original is saved to ${BACKUP} on first install."
+    ;;
+esac
