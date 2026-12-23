@@ -3,7 +3,7 @@
 
 BINARY = sdl2text
 LIBRARIES = -lSDL2 -lSDL2_ttf
-SOURCES = sdl2text.cpp
+SOURCES = sdl2text.cpp pdfview.cpp
 
 all:
 	$(CXX) $(CFLAGS) $(SOURCES) -o $(BINARY) $(LIBRARIES)

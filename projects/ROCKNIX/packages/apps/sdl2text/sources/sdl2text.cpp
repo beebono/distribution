@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (C) 2025-present ROCKNIX (https://github.com/ROCKNIX)
 
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_ttf.h>
+#include "viewer.h"
+
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -28,7 +29,7 @@ static std::filesystem::path get_home_dir() {
     return std::filesystem::path(h ? h : "/storage");
 }
 
-static std::filesystem::path get_config_dir() {
+std::filesystem::path get_config_dir() {
     std::filesystem::path cfgDir = get_home_dir() / ".config" / "sdl2text";
     std::error_code ec;
     std::filesystem::create_directories(cfgDir, ec);
@@ -79,7 +80,7 @@ static LockResult acquire_single_instance() {
 // -------------------- Graceful shutdown --------------------
 // Set by SIGTERM/SIGINT so the main loop can exit cleanly and still save the
 // scroll position, instead of being torn down mid-frame.
-static volatile sig_atomic_t g_quitSignal = 0;
+volatile sig_atomic_t g_quitSignal = 0;
 static void handle_signal(int) { g_quitSignal = 1; }
 
 struct FileConfig { int scroll = 0; int fontSize = 40; }; // default font size 40
@@ -223,6 +224,63 @@ std::vector<std::string> wrap_line(const std::string& line, TTF_Font* font, int 
     return result;
 }
 
+// -------------------- Overlays --------------------
+void draw_counter(SDL_Renderer* ren, TTF_Font* font, int winW, int winH, const std::string& text) {
+    SDL_Surface* surf=TTF_RenderUTF8_Blended(font,text.c_str(),{255,255,255,255});
+    if(!surf) return;
+    SDL_Rect dst={winW-surf->w-15,winH-surf->h-10,surf->w,surf->h};
+    SDL_Rect bg={dst.x-8,dst.y-4,dst.w+16,dst.h+8};
+    SDL_SetRenderDrawBlendMode(ren,SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren,0,0,0,200);
+    SDL_RenderFillRect(ren,&bg);
+    SDL_Texture* tex=SDL_CreateTextureFromSurface(ren,surf);
+    if(tex) SDL_RenderCopy(ren,tex,nullptr,&dst);
+    if(tex) SDL_DestroyTexture(tex);
+    SDL_FreeSurface(surf);
+}
+
+void draw_help(SDL_Renderer* ren, TTF_Font* font, int winW, int winH, const HelpRows& rows) {
+    const int PAD=20, GAP=30, SPACING=8;
+    int leftW=0, rightW=0, titleW=0, rowH=TTF_FontHeight(font)+SPACING;
+    TTF_SizeUTF8(font,"CONTROLS",&titleW,nullptr);
+    for(const auto& [button,action]:rows) {
+        int w=0;
+        TTF_SizeUTF8(font,button.c_str(),&w,nullptr); leftW=std::max(leftW,w);
+        TTF_SizeUTF8(font,action.c_str(),&w,nullptr); rightW=std::max(rightW,w);
+    }
+    float boxW=std::max(titleW,leftW+GAP+rightW)+2*PAD, boxH=((int)rows.size()+1)*rowH+2*PAD;
+
+    // Shrink to fit when the window is small or the font is large
+    float scale=std::min({1.0f,winW/boxW,winH/boxH});
+    float x=(winW-boxW*scale)/2, y=(winH-boxH*scale)/2;
+
+    SDL_FRect box={x,y,boxW*scale,boxH*scale};
+    SDL_SetRenderDrawBlendMode(ren,SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren,0,0,0,220);
+    SDL_RenderFillRectF(ren,&box);
+
+    auto drawText=[&](const std::string& text,int tx,int ty) {
+        SDL_Surface* surf=TTF_RenderUTF8_Blended(font,text.c_str(),{255,255,255,255});
+        if(!surf) return;
+        SDL_Texture* tex=SDL_CreateTextureFromSurface(ren,surf);
+        SDL_FRect dst={x+tx*scale,y+ty*scale,surf->w*scale,surf->h*scale};
+        if(tex) {
+            SDL_SetTextureScaleMode(tex,SDL_ScaleModeLinear);
+            SDL_RenderCopyF(ren,tex,nullptr,&dst);
+            SDL_DestroyTexture(tex);
+        }
+        SDL_FreeSurface(surf);
+    };
+
+    int ty=PAD;
+    drawText("CONTROLS",PAD,ty);
+    for(const auto& [button,action]:rows) {
+        ty+=rowH;
+        drawText(button,PAD,ty);
+        drawText(action,PAD+leftW+GAP,ty);
+    }
+}
+
 // -------------------- Main --------------------
 int main(int argc,char* argv[]) {
     std::string fileArg;
@@ -230,13 +288,13 @@ int main(int argc,char* argv[]) {
     for(int i=1;i<argc;i++) {
         std::string a=argv[i];
         if(a=="--help" || a=="-h") {
-            std::cout << "Usage: " << argv[0] << " <textfile>\n";
+            std::cout << "Usage: " << argv[0] << " <file.txt|file.pdf>\n";
             return 0;
         }
         else if(fileArg.empty()) fileArg=a;
     }
 
-    if(fileArg.empty()) { std::cout << "Usage: " << argv[0] << " <textfile>\n"; return 1; }
+    if(fileArg.empty()) { std::cout << "Usage: " << argv[0] << " <file.txt|file.pdf>\n"; return 1; }
 
     // -------- Refuse to be a second instance --------
     LockResult lock = acquire_single_instance();
@@ -254,8 +312,10 @@ int main(int argc,char* argv[]) {
 
     std::filesystem::path textFilePath=std::filesystem::absolute(fileArg);
     std::string textFile=textFilePath.string();
-    auto lines=load_file_lines(textFile);
-    if(lines.empty()) { std::cout << "Failed to load file\n"; return 1; }
+    const bool pdf=is_pdf(textFilePath);
+    std::vector<std::string> lines;
+    if(!pdf) lines=load_file_lines(textFile);
+    if(!pdf && lines.empty()) { std::cout << "Failed to load file\n"; return 1; }
 
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER)!=0) { std::cerr << "SDL_Init error\n"; return 1; }
     if(TTF_Init()!=0) { std::cerr << "TTF_Init error\n"; SDL_Quit(); return 1; }
@@ -293,6 +353,26 @@ int main(int argc,char* argv[]) {
 
     SDL_GameController* pad=nullptr;
     for(int i=0;i<SDL_NumJoysticks();i++) { if(SDL_IsGameController(i)) { pad=SDL_GameControllerOpen(i); if(pad) break; } }
+
+    auto cleanup=[&]() {
+        if(pad) SDL_GameControllerClose(pad);
+        if(font) TTF_CloseFont(font);
+        if(ren) SDL_DestroyRenderer(ren);
+        if(win) SDL_DestroyWindow(win);
+        TTF_Quit();
+        SDL_Quit();
+
+        // Screen is clear; keep the name a moment longer to swallow a press that
+        // landed as the guide was closing.
+        struct timespec grace = {0, EXIT_GRACE_NS};
+        nanosleep(&grace, nullptr);
+    };
+
+    if(pdf) {
+        int rc=run_pdf_viewer({ren,font,pad,WINDOW_W,WINDOW_H},textFile);
+        cleanup();
+        return rc;
+    }
 
     // -------------------- Wrapped text (strings only, no textures) --------------------
     std::vector<std::string> wrapped;
@@ -375,7 +455,6 @@ int main(int argc,char* argv[]) {
     bool touchActive=false;
     float lastTouchY=0.0f;
     const float TOUCH_MULTIPLIER=1.75f;
-    SDL_Color helpColor={255,255,255,255}, boxColor={0,0,0,200};
 
     while(running) {
         if(g_quitSignal) { running=false; break; }
@@ -482,67 +561,15 @@ int main(int argc,char* argv[]) {
 
         // Help overlay
         if(showHelp) {
-            std::vector<std::string> helpLines={
-                "CONTROLS:",
-                "SELECT          - Toggle Help Screen",
-                "STICK UP/DOWN   - Scroll Up / Down",
-                "DPAD UP/DOWN    - Scroll Up / Down",
-                "L1/R1           - Skip Up / Down",
-                "DPAD LEFT/RIGHT - + / - Text Size",
-                "TOUCHSCREEN     - Scroll Up / Down",
-                "A / B           - Exit"
-            };
-
-            int helpLineHeight=TTF_FontLineSkip(font);
-            int boxH=40+((int)helpLines.size()*(helpLineHeight+8));
-            int boxW=WINDOW_W/2;
-            int boxX=(WINDOW_W-boxW)/2, boxY=(WINDOW_H-boxH)/2;
-
-            SDL_Rect helpBox={boxX,boxY,boxW,boxH};
-            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-            SDL_SetRenderDrawColor(ren, boxColor.r, boxColor.g, boxColor.b, boxColor.a);
-            SDL_RenderFillRect(ren,&helpBox);
-
-            int ty=boxY+20;
-            int columnSplit=375;
-
-            for(auto &line:helpLines) {
-                size_t dashPos=line.find(" - ");
-                if(dashPos!=std::string::npos) {
-                    std::string leftPart=line.substr(0,dashPos);
-                    std::string rightPart=line.substr(dashPos);
-
-                    SDL_Surface* surf1=TTF_RenderUTF8_Blended(font,leftPart.c_str(),helpColor);
-                    if(surf1) {
-                        SDL_Texture* tex1=SDL_CreateTextureFromSurface(ren,surf1);
-                        SDL_Rect dst1={boxX+20,ty,surf1->w,surf1->h};
-                        if(tex1) SDL_RenderCopy(ren,tex1,nullptr,&dst1);
-                        int h1=surf1->h;
-                        if(tex1) SDL_DestroyTexture(tex1);
-                        SDL_FreeSurface(surf1);
-
-                        SDL_Surface* surf2=TTF_RenderUTF8_Blended(font,rightPart.c_str(),helpColor);
-                        if(surf2) {
-                            SDL_Texture* tex2=SDL_CreateTextureFromSurface(ren,surf2);
-                            SDL_Rect dst2={boxX+20+columnSplit,ty,surf2->w,surf2->h};
-                            if(tex2) SDL_RenderCopy(ren,tex2,nullptr,&dst2);
-                            if(tex2) SDL_DestroyTexture(tex2);
-                            SDL_FreeSurface(surf2);
-                        }
-                        ty+=h1+8;
-                    }
-                } else {
-                    SDL_Surface* surf=TTF_RenderUTF8_Blended(font,line.c_str(),helpColor);
-                    if(surf) {
-                        SDL_Texture* tex=SDL_CreateTextureFromSurface(ren,surf);
-                        SDL_Rect dst={boxX+20,ty,surf->w,surf->h};
-                        if(tex) SDL_RenderCopy(ren,tex,nullptr,&dst);
-                        ty+=surf->h+8;
-                        if(tex) SDL_DestroyTexture(tex);
-                        SDL_FreeSurface(surf);
-                    }
-                }
-            }
+            draw_help(ren,font,WINDOW_W,WINDOW_H,{
+                {"SELECT","Toggle Help Screen"},
+                {"STICK UP/DOWN","Scroll Up / Down"},
+                {"DPAD UP/DOWN","Scroll Up / Down"},
+                {"L1/R1","Skip Up / Down"},
+                {"DPAD LEFT/RIGHT","- / + Text Size"},
+                {"TOUCHSCREEN","Scroll Up / Down"},
+                {"A / B","Exit"}
+            });
         }
 
         // ---- Line Counter (bottom-right) ----
@@ -551,34 +578,7 @@ int main(int argc,char* argv[]) {
             if(currentLine<1) currentLine=1;
             if(currentLine>totalLines) currentLine=totalLines;
 
-            std::string lcText = std::to_string(currentLine) + "/" + std::to_string(totalLines);
-            SDL_Color lcColor = {255,255,255,255};
-
-            SDL_Surface* lcSurf = TTF_RenderUTF8_Blended(font, lcText.c_str(), lcColor);
-            if (lcSurf) {
-                SDL_Texture* lcTex = SDL_CreateTextureFromSurface(ren, lcSurf);
-                if (lcTex) {
-                    SDL_Rect textRect;
-                    textRect.w = lcSurf->w;
-                    textRect.h = lcSurf->h;
-                    textRect.x = WINDOW_W - textRect.w - 15;
-                    textRect.y = WINDOW_H - textRect.h - 10;
-
-                    SDL_Rect bgRect;
-                    bgRect.x = textRect.x - 8;
-                    bgRect.y = textRect.y - 4;
-                    bgRect.w = textRect.w + 16;
-                    bgRect.h = textRect.h + 8;
-
-                    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-                    SDL_SetRenderDrawColor(ren, 0, 0, 0, 200);
-                    SDL_RenderFillRect(ren, &bgRect);
-
-                    SDL_RenderCopy(ren, lcTex, nullptr, &textRect);
-                    SDL_DestroyTexture(lcTex);
-                }
-                SDL_FreeSurface(lcSurf);
-            }
+            draw_counter(ren,font,WINDOW_W,WINDOW_H,std::to_string(currentLine)+"/"+std::to_string(totalLines));
         }
 
         SDL_RenderPresent(ren);
@@ -590,16 +590,6 @@ int main(int argc,char* argv[]) {
     save_config(cfg);
 
     clearCache();
-    if(pad) SDL_GameControllerClose(pad);
-    if(font) TTF_CloseFont(font);
-    if(ren) SDL_DestroyRenderer(ren);
-    if(win) SDL_DestroyWindow(win);
-    TTF_Quit();
-    SDL_Quit();
-
-    // Screen is clear; keep the name a moment longer to swallow a press that
-    // landed as the guide was closing.
-    struct timespec grace = {0, EXIT_GRACE_NS};
-    nanosleep(&grace, nullptr);
+    cleanup();
     return 0;
 }
